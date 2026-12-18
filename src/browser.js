@@ -60,7 +60,7 @@ async function launch() {
   const child = spawn(
     bin,
     // Wide enough for WhatsApp Web's two-pane layout (chat list beside the open chat).
-    [`--user-data-dir=${PROFILE_DIR}`, `--remote-debugging-port=${CDP_PORT}`, "--window-size=1280,900", "--no-first-run", "--no-default-browser-check", ...extra, WA_URL],
+    [`--user-data-dir=${PROFILE_DIR}`, `--remote-debugging-port=${CDP_PORT}`, "--window-size=1280,900", "--no-first-run", "--no-default-browser-check", ...extra, ...(process.env.WA_STUDIO_USER_AGENT ? [`--user-agent=${process.env.WA_STUDIO_USER_AGENT}`] : []), WA_URL],
     { detached: true, stdio: "ignore" },
   );
   child.unref();
