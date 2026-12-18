@@ -105,10 +105,23 @@ async function openChat(page, name) {
 
 // Types the text (Shift+Enter between lines), sends it with Enter, then waits until WhatsApp shows it as sent.
 // dryRun stops after opening and checking the chat.
+const TYPING = /(typing|mengetik|recording|merekam)/i;
+async function waitQuiet(page) {
+  const max = Number(process.env.WA_STUDIO_QUIET_MAX_S ?? 180) * 1000, t0 = Date.now();
+  let waited = 0;
+  while (Date.now() - t0 < max) {
+    const sub = await page.locator("#main header").first().innerText().catch(() => "");
+    if (!TYPING.test(sub)) break;
+    await page.waitForTimeout(5000); waited += 5;
+  }
+  return waited;
+}
+
 export async function send(name, text, { dryRun = false } = {}) {
   const page = await readyPage();
   const chat = await openChat(page, name);
   if (dryRun) return { chat, status: "dry-run: chat ditemukan dan dibuka, tidak ada yang diketik atau dikirim" };
+  const waitedTyping = await waitQuiet(page);
   const composer = page.locator(SEL.composer).first();
   await composer.click();
   const lines = String(text).replace(/\r\n?/g, "\n").split("\n");
@@ -144,7 +157,7 @@ export async function send(name, text, { dryRun = false } = {}) {
   }
   const left = norm(await composer.innerText().catch(() => ""));
   if (left) throw new WaError("Pesan masih ada di kotak ketik setelah Enter; WhatsApp tidak mengirimnya. Cek jendela browser.");
-  return { chat, status: tick };
+  return { chat, status: tick, waited_typing_s: waitedTyping };
 }
 
 // Attachments: the "+" (Attach) button in the chat footer opens a menu whose "Document" entry owns a hidden
@@ -167,11 +180,18 @@ export async function sendFiles(name, paths, { dryRun = false } = {}) {
   const page = await readyPage();
   const chat = await openChat(page, name);
   if (dryRun) return { chat, status: "dry-run: chat ditemukan dan dibuka, tidak ada file yang dikirim" };
+  const waitedTyping = await waitQuiet(page);
+  const media = paths.every((x) => /\.(png|jpe?g|webp)$/i.test(x));
   try {
     await page.locator(ATTACH).first().click({ timeout: 8000 });
     await page.waitForTimeout(800);
     const input = page.locator('input[type="file"][accept="*"]').first();
-    if (await input.count()) {
+    if (media) {
+      // Photos are not pre-rendered inputs: the "Photos & videos" menu item opens a file chooser (inline photo, not document/sticker).
+      const item = page.locator('[role="menuitem"][aria-label="Photos & videos"], [role="menuitem"][aria-label="Foto & video"], [role="menuitem"][aria-label="Foto & Video"]').first();
+      const [chooser] = await Promise.all([page.waitForEvent("filechooser", { timeout: 10000 }), item.click({ timeout: 8000 })]);
+      await chooser.setFiles(paths);
+    } else if (await input.count()) {
       await input.setInputFiles(paths);
     } else {
       const item = page.locator('[role="menuitem"][aria-label="Document"], [role="menuitem"][aria-label="Dokumen"]').first();
@@ -189,6 +209,7 @@ export async function sendFiles(name, paths, { dryRun = false } = {}) {
     await page.locator('[role="dialog"]').getByRole("button", { name: /^(Discard|Buang)$/ }).click({ timeout: 3000 }).catch(() => {});
     throw new WaError(`Gagal melampirkan/mengirim file (${e.message.split("\n")[0]}). Screenshot: ~/.wa-studio/last-file-error.png`);
   }
+  if (media) { await page.waitForTimeout(12000); return { chat, files: paths.map((x) => basename(x)), status: "photo sent", waited_typing_s: waitedTyping }; }
   const names = paths.map((p) => basename(p));
   const end = Date.now() + 120000;
   let ticks = {};

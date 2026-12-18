@@ -1,0 +1,12 @@
+# wa-studio headless di server Linux (Podman rootless), untuk report terjadwal.
+# Build dari root repo:  podman build -t localhost/wa-studio:current -f deploy/podman/Containerfile .
+FROM mcr.microsoft.com/playwright:v1.66.0-noble@sha256:53d5d5e3cd8179ce4918b00797931f5bc2c4ea4963349bef423e6d43628308e9
+WORKDIR /app
+COPY --chown=pwuser:pwuser package.json package-lock.json /app/
+RUN npm ci --omit=dev --no-audit --no-fund
+COPY --chown=pwuser:pwuser src/ /app/src/
+COPY --chown=pwuser:pwuser --chmod=0755 deploy/podman/entrypoint.sh /app/entrypoint.sh
+RUN chmod -R a+rX /app
+USER pwuser
+ENV WA_STUDIO_HOME=/data TZ=Asia/Jakarta
+ENTRYPOINT ["/app/entrypoint.sh"]
