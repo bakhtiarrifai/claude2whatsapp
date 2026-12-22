@@ -1,0 +1,13 @@
+{
+  "title": "Nama report yang tampil di notifikasi",
+  "pic": "nama PIC report (penerima ⚠️)",
+  "alert_telegram": "",
+  "live": {
+    "telegram": ["-100xxxxxxxxxx"],
+    "whatsapp": ["Nama Grup WA Persis"]
+  },
+  "test": {
+    "telegram": [],
+    "whatsapp": ["Nama kontak PIC"]
+  }
+}

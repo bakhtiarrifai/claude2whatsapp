@@ -40,7 +40,28 @@ Perilaku tambahan versi ini:
 - Menunggu selama ada yang sedang mengetik/merekam di chat itu (maks `WA_STUDIO_QUIET_MAX_S`, default 180 detik).
 - Batch berisi gambar saja dikirim lewat "Foto & video" (tampil sebagai foto, bukan dokumen/stiker).
 - `WA_STUDIO_USER_AGENT` dipakai sebagai user agent browser (WhatsApp menolak "HeadlessChrome").
+- File besar (mis. Excel 25 MB) diberi waktu upload sampai 5 menit.
+- Popup tips WhatsApp Web (mis. "View recent calls…") ditutup otomatis sebelum mencari chat.
+- Kotak ketik dikosongkan sepenuhnya sebelum mengetik; kalau masih ada draft sisa, pengiriman dibatalkan (tidak ada teks dobel).
 - Batas bawaan tetap berlaku: jeda minimal 20 detik antar pesan, maksimal 30 pesan per jam.
+
+### Mention di pesan teks
+
+Tulis token di file teks yang dikirim dengan `send`:
+
+| Token | Hasil |
+|-------|-------|
+| `@{all}` | mention "semua anggota" grup (semua dapat notifikasi) |
+| `@{Nama Kontak}` | mention kontak dengan nama persis seperti di WhatsApp bot |
+| `@{628123456789\|Nama}` | mention lewat nomor; nama tampilan dicari otomatis (cache 7 hari di `$WA_DATA/wa-names.json`), `Nama` dipakai kalau gagal |
+
+Mention hanya bisa ke anggota grup. Kalau orangnya bukan anggota (atau di chat pribadi), token ditulis sebagai teks
+biasa `@Nama` dan pesan tetap terkirim. Contoh: `cc @{628123456789|Budi} @{all}`. Simpan daftar nomor di server, bukan di repo.
+
+### report-bot
+
+Untuk banyak report/tim dengan satu bot Telegram + satu nomor WA, lihat [`report-bot/`](../../report-bot/README.md):
+tim meng-upload bundle, admin yang menentukan grup tujuan.
 
 ## Catatan teknis
 

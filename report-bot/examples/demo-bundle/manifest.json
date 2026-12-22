@@ -1,0 +1,7 @@
+{
+  "report": "demo",
+  "mode": "test",
+  "items": [
+    { "type": "text", "file": "summary.txt" }
+  ]
+}

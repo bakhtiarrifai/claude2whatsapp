@@ -1,6 +1,8 @@
 // WhatsApp Web driver: reads the screen and clicks the same controls a person would. One action at a time; the
 // caller (core.js) serialises calls and enforces the sending pace.
 import { getWaPage } from "./browser.js";
+import { join } from "node:path";
+import { HOME } from "./config.js";
 
 const SEL = {
   qr: 'canvas[aria-label*="QR"], div[data-ref] canvas',
@@ -62,6 +64,10 @@ async function readyPage() {
 }
 
 async function clearSearch(page) {
+  for (const sel of ['#wa-popovers-bucket [aria-label="Close"]', '#wa-popovers-bucket [aria-label="Tutup"]', '#wa-popovers-bucket button']) {
+    const x = page.locator(sel).first();
+    if (await x.count().catch(() => 0)) { await x.click({ timeout: 2000 }).catch(() => {}); await page.waitForTimeout(300); }
+  }
   const box = page.locator(SEL.search).first();
   await box.click();
   await page.keyboard.press(process.platform === "darwin" ? "Meta+A" : "Control+A");
@@ -117,17 +123,82 @@ async function waitQuiet(page) {
   return waited;
 }
 
+const MENTION = /@\{([^{}]{1,80})\}/g;
+const NAMES_FILE = join(HOME, "wa-names.json");  // number -> display name cache
+async function lookupName(page, num) {
+  const fs = await import("node:fs");
+  let cache = {};
+  try { cache = JSON.parse(fs.readFileSync(NAMES_FILE, "utf8")); } catch {}
+  const hit = cache[num];
+  if (hit && Date.now() - hit.t < 7 * 864e5) return hit.name;
+  const box = page.locator(SEL.search).first();
+  await box.click();
+  for (let k = 0; k < 8; k++) {
+    await page.keyboard.press("Control+A"); await page.keyboard.press("Backspace");
+    if (!(await box.innerText().catch(() => "")).trim()) break;
+    await page.waitForTimeout(200);
+  }
+  if ((await box.innerText().catch(() => "")).trim()) throw new Error("compose box could not be cleared (draft left)");
+  await page.keyboard.type(num.replace(/^62/, ""), { delay: 25 });
+  await page.waitForTimeout(3000);
+  // results come in sections ("Chats", "Contacts", then "Groups in common", "Messages"): keep only contact/chat hits
+  const titles = await page.evaluate(() => {
+    const out = []; let keep = true;
+    for (const e of document.querySelectorAll("#pane-side *")) {
+      if (e.childElementCount) continue;
+      const t = (e.innerText || "").trim();
+      if (/^(chats|contacts|chat|kontak)$/i.test(t)) keep = true;
+      else if (/^(groups in common|grup yang sama|messages|pesan|groups|grup)$/i.test(t)) keep = false;
+      else if (keep && e.getAttribute("title") && e.closest("[role=listitem], [role=row], [role=gridcell]")) out.push(e.getAttribute("title"));
+    }
+    return out;
+  });
+  await clearSearch(page);
+  const uniq = [...new Set(titles)];
+  const name = uniq.length === 1 ? uniq[0] : null;      // ambiguous or not found -> no mention
+  cache[num] = { name, t: Date.now(), cand: uniq.slice(0, 3) };
+  fs.writeFileSync(NAMES_FILE, JSON.stringify(cache), { mode: 0o600 });
+  return name;
+}
+async function typeMention(page, tok, names) {
+  const [key, fallback] = tok.split("|").map((x) => x.trim());
+  const isAll = key === "all", isNum = /^62\d{7,13}$/.test(key);
+  const label = isAll ? "all" : isNum ? (names[key] || null) : key;
+  if (!label) { await page.keyboard.insertText("@" + (fallback || key)); return false; }
+  const query = isAll ? "all" : label.split(/\s+/)[0];   // a space closes the mention list: search by the first word, pick the exact name
+  await page.keyboard.type("@" + query, { delay: 40 });
+  await page.waitForTimeout(1500);
+  const btn = isAll
+    ? page.locator('button:has([data-testid="mention-all-list-item"])').first()
+    : page.locator('button:has([data-testid="contact-mention-list-item"])').filter({ hasText: new RegExp("^\\s*" + label.replace(/[.*+?^${}()|[\]\\]/g, "\\export async function send(name, text, { dryRun = false } = {}) {") + "\\s*$") }).first();
+  if (await btn.count()) { await btn.click({ timeout: 5000 }); await page.waitForTimeout(400); return true; }
+  for (let i = 0; i < query.length; i++) await page.keyboard.press("Backspace");   // keep the "@", type the rest as text
+  // Escape only closes an open mention list; with no list (private chat) it would close the chat itself
+  if (await page.locator('[data-testid="contact-mention-list-item"], [data-testid="mention-all-list-item"]').count()) await page.keyboard.press("Escape").catch(() => {});
+  await page.keyboard.insertText(isAll ? "all" : (fallback || label));
+  return false;
+}
+
 export async function send(name, text, { dryRun = false } = {}) {
   const page = await readyPage();
+  const names = {};
+  for (const m of String(text).matchAll(MENTION)) { const k = m[1].split("|")[0].trim(); if (/^62\d{7,13}$/.test(k) && !(k in names)) names[k] = await lookupName(page, k); }
   const chat = await openChat(page, name);
-  if (dryRun) return { chat, status: "dry-run: chat ditemukan dan dibuka, tidak ada yang diketik atau dikirim" };
+  if (dryRun) return { chat, status: "dry-run: chat ditemukan dan dibuka, tidak ada yang diketik atau dikirim", mentions_resolved: Object.values(names).filter(Boolean).length, mentions_unresolved: Object.values(names).filter((x) => !x).length };
   const waitedTyping = await waitQuiet(page);
   const composer = page.locator(SEL.composer).first();
   await composer.click();
   const lines = String(text).replace(/\r\n?/g, "\n").split("\n");
+  let mentioned = 0;
   for (let i = 0; i < lines.length; i++) {
     if (i) await page.keyboard.press("Shift+Enter");
-    if (lines[i]) await page.keyboard.insertText(lines[i]);
+    let last = 0;
+    for (const m of lines[i].matchAll(MENTION)) {
+      if (m.index > last) await page.keyboard.insertText(lines[i].slice(last, m.index));
+      if (await typeMention(page, m[1], names)) mentioned++;
+      last = m.index + m[0].length;
+    }
+    if (lines[i].slice(last)) await page.keyboard.insertText(lines[i].slice(last));
   }
   const typed = norm(await composer.innerText());
   if (!typed) throw new WaError("Kotak pesan tetap kosong setelah mengetik. Pesan tidak dikirim.");
@@ -151,13 +222,13 @@ export async function send(name, text, { dryRun = false } = {}) {
       if (labels.some((l) => /^(delivered|diterima)$/.test(l))) return "delivered";
       if (labels.some((l) => /^(sent|terkirim)$/.test(l))) return "sent";
       return "pending";
-    }, [SEL.messages, norm(lines.find((l) => l.trim()) ?? "").slice(0, 60)]);
+    }, [SEL.messages, norm(lines.map((l) => l.split(MENTION)[0]).find((l) => l.trim().length >= 8) ?? "").slice(0, 60)]);
     if (r) tick = r;
     if (r && r !== "pending") break;
   }
   const left = norm(await composer.innerText().catch(() => ""));
   if (left) throw new WaError("Pesan masih ada di kotak ketik setelah Enter; WhatsApp tidak mengirimnya. Cek jendela browser.");
-  return { chat, status: tick, waited_typing_s: waitedTyping };
+  return { chat, status: tick, waited_typing_s: waitedTyping, mentions: mentioned };
 }
 
 // Attachments: the "+" (Attach) button in the chat footer opens a menu whose "Document" entry owns a hidden
@@ -190,13 +261,13 @@ export async function sendFiles(name, paths, { dryRun = false } = {}) {
       // Photos are not pre-rendered inputs: the "Photos & videos" menu item opens a file chooser (inline photo, not document/sticker).
       const item = page.locator('[role="menuitem"][aria-label="Photos & videos"], [role="menuitem"][aria-label="Foto & video"], [role="menuitem"][aria-label="Foto & Video"]').first();
       const [chooser] = await Promise.all([page.waitForEvent("filechooser", { timeout: 10000 }), item.click({ timeout: 8000 })]);
-      await chooser.setFiles(paths);
+      await chooser.setFiles(paths, { timeout: 300000 });
     } else if (await input.count()) {
-      await input.setInputFiles(paths);
+      await input.setInputFiles(paths, { timeout: 300000 });
     } else {
       const item = page.locator('[role="menuitem"][aria-label="Document"], [role="menuitem"][aria-label="Dokumen"]').first();
       const [chooser] = await Promise.all([page.waitForEvent("filechooser", { timeout: 10000 }), item.click({ timeout: 8000 })]);
-      await chooser.setFiles(paths);
+      await chooser.setFiles(paths, { timeout: 300000 });
     }
     const sendBtn = page.locator(PREVIEW_SEND).last();
     await sendBtn.waitFor({ state: "visible", timeout: 20000 });

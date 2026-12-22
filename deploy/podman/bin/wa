@@ -3,6 +3,7 @@
 #   cli: status [--qr /data/qr.png] | groups | history [n] | check <chat> | send <chat> <file.txt> | send-file <chat> <file...>
 # WA_DATA     : folder sesi WhatsApp + log (default ~/wa-studio-data). Isinya = akses penuh akun WA, jaga 0700.
 # WA_FILES_DIR: folder file yang boleh dikirim, dipasang read-only di /reports (default ~/reports).
+# RBOT_OUTBOX : (opsional) folder outbox report-bot, dipasang read-only di /outbox.
 set -euo pipefail
 REPO="$(cd "$(dirname "$0")/../../.." && pwd)"
 DATA="${WA_DATA:-$HOME/wa-studio-data}" FILES="${WA_FILES_DIR:-$HOME/reports}"
@@ -16,7 +17,7 @@ case "${1:-}" in
     exec podman run --rm --name "$NAME" --user 0:0 --network pasta:-4 \
       --read-only --tmpfs /tmp --shm-size 512m --memory 1g --pids-limit 512 \
       --security-opt no-new-privileges --cap-drop ALL \
-      -v "$DATA:/data" -v "$FILES:/reports:ro" "$IMG" ;;
+      -v "$DATA:/data" -v "$FILES:/reports:ro" ${RBOT_OUTBOX:+-v "$RBOT_OUTBOX:/outbox:ro"} "$IMG" ;;
   stop) podman stop -t 10 "$NAME" ;;
   logs) tail -n "${2:-30}" "$DATA/daemon.log" ;;
   "") sed -n '2,5p' "$0" >&2; exit 2 ;;
