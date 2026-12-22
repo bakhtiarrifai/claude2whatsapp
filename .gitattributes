@@ -1,0 +1,6 @@
+*.sh text eol=lf
+deploy/podman/bin/* text eol=lf
+*.service text eol=lf
+Containerfile text eol=lf
+report-bot/bin/* text eol=lf
+*.timer text eol=lf

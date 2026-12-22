@@ -1,0 +1,7 @@
+[Unit]
+Description=report-bot: send READY report bundles to Telegram/WhatsApp
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/report-bot/bin/rbot dispatch
+TimeoutStartSec=2h

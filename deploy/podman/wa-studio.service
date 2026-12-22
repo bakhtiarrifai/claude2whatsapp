@@ -1,0 +1,14 @@
+# Salin ke ~/.config/systemd/user/, lalu: systemctl --user daemon-reload && systemctl --user enable --now wa-studio
+# Ganti path di ExecStart sesuai lokasi clone repo. Butuh: loginctl enable-linger $USER
+[Unit]
+Description=wa-studio (WhatsApp Web, headless)
+After=network-online.target
+
+[Service]
+ExecStart=%h/claude2whatsapp/deploy/podman/bin/wa start
+ExecStop=%h/claude2whatsapp/deploy/podman/bin/wa stop
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target

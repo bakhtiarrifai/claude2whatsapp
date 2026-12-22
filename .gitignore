@@ -1,1 +1,9 @@
 node_modules/
+
+# report-bot runtime data: never commit
+report-bot/outbox/
+report-bot/state/
+report-bot/secrets/
+report-bot/logs/
+report-bot/reports/*.json
+__pycache__/

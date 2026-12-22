@@ -1,0 +1,399 @@
+#!/usr/bin/env python3
+"""report-bot: shared Telegram + WhatsApp delivery for daily reports on a Linux server (with wa-studio from this repo).
+
+A team (or an agent such as agy) produces a *bundle*: a folder with the report files and a manifest.json,
+uploads it to  ~/report-bot/outbox/<report>/<bundle-id>/  and creates an empty READY file last.
+The dispatcher (systemd timer, every 2 min) validates the bundle and sends it, item by item, to the
+destinations the ADMIN configured for that report in reports/<report>.json. Teams never choose destinations.
+
+  rbot dispatch                 send every READY bundle not yet done (timer)
+  rbot send <bundle-dir>        validate + send one bundle now
+  rbot validate <bundle-dir>    check a bundle without sending
+  rbot status [report]          recent bundles and their state
+  rbot reports                  configured reports and destinations
+  rbot notify <text>            message to the admin Telegram chat
+Idempotent: every (destination, item) that went out is marked in state/, so retries only send what is missing.
+Secrets: secrets/telegram.env (TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID = admin chat), 0600; never logged.
+"""
+import argparse, datetime as dt, fcntl, hashlib, json, os, pathlib, re, stat, subprocess, sys, time, uuid
+import urllib.error, urllib.request
+
+HOME = pathlib.Path(os.environ.get("RBOT_HOME") or pathlib.Path(__file__).resolve().parent.parent)
+OUTBOX, STATE, REPORTS, SECRETS, LOGS = (HOME / d for d in ("outbox", "state", "reports", "secrets", "logs"))
+# wa-studio (deploy/podman in this repo). RBOT_OUTBOX=<RBOT_HOME>/outbox must be set for `deploy/podman/bin/wa start`
+# so the container sees the bundles read-only at /outbox.
+WA = pathlib.Path(os.environ.get("RBOT_WA") or HOME.parent / "deploy/podman/bin/wa")
+WA_LOCK = pathlib.Path(os.environ.get("RBOT_WA_LOCK")
+                       or pathlib.Path(os.environ.get("WA_DATA") or pathlib.Path.home() / "wa-studio-data") / ".send.lock")
+WA_OUTBOX = "/outbox"                                         # OUTBOX as mounted inside the wa-studio container
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,40}$")
+BUNDLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
+FILE_RE = re.compile(r"^[^/\\\x00-\x1f]{1,150}$")
+PHOTO_EXT = {".png", ".jpg", ".jpeg"}
+MAX_ITEMS, TEXT_MAX, CAPTION_MAX = 10, 4000, 1000
+TG_MAX, WA_MAX = 50 * 2**20, 90 * 2**20
+MAX_AGE_H = 36            # never send stale bundles (e.g. found after a long outage)
+MAX_ATTEMPTS = 20         # ~40 min of retries at the 2-min timer, then give up and alert
+ALERT_AT = 3
+
+
+def log(msg):
+    LOGS.mkdir(exist_ok=True)
+    line = f"{dt.datetime.now():%Y-%m-%d %H:%M:%S} {msg}"
+    print(line)
+    with open(LOGS / "rbot.log", "a", encoding="utf-8") as f:
+        f.write(line + "\n")
+
+
+class BundleError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- config / secrets
+def load_env(path):
+    try:
+        txt = pathlib.Path(path).read_text(encoding="utf-8")
+    except OSError:
+        return {}
+    return {k.strip(): v.strip() for k, v in (l.split("=", 1) for l in txt.splitlines() if "=" in l and not l.startswith("#"))}
+
+
+def telegram_secret():
+    v = load_env(SECRETS / "telegram.env")
+    return v.get("TELEGRAM_BOT_TOKEN"), v.get("TELEGRAM_CHAT_ID")
+
+
+def report_cfg(name):
+    if not NAME_RE.match(name):
+        raise BundleError(f"invalid report name {name!r}")
+    p = REPORTS / f"{name}.json"
+    if not p.is_file():
+        raise BundleError(f"report {name!r} is not registered (admin: create reports/{name}.json)")
+    cfg = json.loads(p.read_text(encoding="utf-8"))
+    cfg.setdefault("title", name)
+    return cfg
+
+
+def destinations(cfg, mode, channels):
+    """(channel, dest) pairs. Admin-defined only; 'default' = admin Telegram chat."""
+    block = cfg.get("test" if mode == "test" else "live", {})
+    out = []
+    for ch in ("telegram", "whatsapp"):
+        if channels and ch not in channels:
+            continue
+        for d in block.get(ch, []):
+            if ch == "telegram" and d == "default":
+                d = telegram_secret()[1] or ""
+            if d:
+                out.append((ch, str(d)))
+    return out
+
+
+# ---------------------------------------------------------------- bundle validation
+def validate(bdir: pathlib.Path):
+    bdir = bdir.resolve()
+    if OUTBOX.resolve() not in bdir.parents:
+        raise BundleError("bundle must live under outbox/<report>/<bundle-id>/")
+    report, bid = bdir.parent.name, bdir.name
+    if not BUNDLE_RE.match(bid):
+        raise BundleError(f"invalid bundle id {bid!r}")
+    cfg = report_cfg(report)
+    try:
+        man = json.loads((bdir / "manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise BundleError(f"manifest.json missing or not valid JSON ({type(e).__name__})")
+    if man.get("report") != report:
+        raise BundleError(f"manifest.report {man.get('report')!r} != folder {report!r}")
+    mode = man.get("mode", "live")
+    if mode not in ("live", "test"):
+        raise BundleError("manifest.mode must be 'live' or 'test'")
+    channels = man.get("channels") or []
+    if any(c not in ("telegram", "whatsapp") for c in channels):
+        raise BundleError("manifest.channels: only 'telegram' and/or 'whatsapp'")
+    items = man.get("items") or []
+    if not 1 <= len(items) <= MAX_ITEMS:
+        raise BundleError(f"manifest.items: 1..{MAX_ITEMS} items")
+    for i, it in enumerate(items):
+        t, fn = it.get("type"), it.get("file", "")
+        if t not in ("photo", "text", "document"):
+            raise BundleError(f"item {i}: type must be photo | text | document")
+        if not FILE_RE.match(fn) or fn in (".", "..") or fn.startswith("."):
+            raise BundleError(f"item {i}: bad file name {fn!r} (plain name inside the bundle folder)")
+        p = bdir / fn
+        st = os.lstat(p) if os.path.lexists(p) else None
+        if not st or not stat.S_ISREG(st.st_mode):
+            raise BundleError(f"item {i}: {fn!r} missing or not a regular file (no symlinks)")
+        ext = p.suffix.lower()
+        if t == "photo" and ext not in PHOTO_EXT:
+            raise BundleError(f"item {i}: photo must be .png/.jpg")
+        if t == "text":
+            if ext != ".txt":
+                raise BundleError(f"item {i}: text must be a .txt file")
+            try:
+                txt = p.read_text(encoding="utf-8").strip()
+            except UnicodeDecodeError:
+                raise BundleError(f"item {i}: text file must be UTF-8")
+            if not txt or len(txt) > TEXT_MAX:
+                raise BundleError(f"item {i}: text must be 1..{TEXT_MAX} characters")
+        if len(it.get("caption", "")) > CAPTION_MAX:
+            raise BundleError(f"item {i}: caption max {CAPTION_MAX} characters")
+        lim = WA_MAX if channels == ["whatsapp"] else TG_MAX
+        if st.st_size > lim or st.st_size == 0:
+            raise BundleError(f"item {i}: {fn!r} is {st.st_size} bytes (limit {lim // 2**20} MB)")
+    dests = destinations(cfg, mode, channels)
+    if not dests:
+        raise BundleError(f"no {mode} destinations configured for report {report!r}")
+    return {"report": report, "id": bid, "dir": bdir, "cfg": cfg, "mode": mode, "items": items, "dests": dests}
+
+
+# ---------------------------------------------------------------- senders
+def _tg_post(method, fields, file=None):
+    token, _ = telegram_secret()
+    if not token:
+        return False, "no telegram token"
+    b = uuid.uuid4().hex
+    body = bytearray()
+    for k, v in fields.items():
+        body += f'--{b}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
+    if file:
+        field, path = file
+        name = path.name.replace('"', "")
+        body += f'--{b}\r\nContent-Disposition: form-data; name="{field}"; filename="{name}"\r\nContent-Type: application/octet-stream\r\n\r\n'.encode()
+        body += path.read_bytes() + b"\r\n"
+    body += f"--{b}--\r\n".encode()
+    req = urllib.request.Request(f"https://api.telegram.org/bot{token}/{method}", data=bytes(body), method="POST",
+                                 headers={"Content-Type": f"multipart/form-data; boundary={b}"})
+    try:
+        with urllib.request.urlopen(req, timeout=300) as r:
+            ok = json.loads(r.read()).get("ok", False)
+            return ok, "" if ok else "ok=false"
+    except urllib.error.HTTPError as e:   # never log the URL: it contains the token
+        return False, f"HTTP {e.code}"
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        return False, type(e).__name__
+
+
+def send_telegram(chat, it, path):
+    cap = it.get("caption", "")
+    if it["type"] == "text":
+        return _tg_post("sendMessage", {"chat_id": chat, "text": path.read_text(encoding="utf-8").strip()})
+    if it["type"] == "photo":
+        return _tg_post("sendPhoto", {"chat_id": chat, "caption": cap}, ("photo", path))
+    return _tg_post("sendDocument", {"chat_id": chat, "caption": cap}, ("document", path))
+
+
+def wa_state():
+    try:
+        out = subprocess.run([str(WA), "status"], capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL).stdout
+        m = re.search(r'"state":\s*"([a-z]+)"', out)
+        return m.group(1) if m else "down"
+    except (OSError, subprocess.TimeoutExpired):
+        return "down"
+
+
+def send_whatsapp(chat, it, path, b):
+    inner = f"{WA_OUTBOX}/{b['report']}/{b['id']}/{path.name}"
+    args = [str(WA), "send", chat, inner] if it["type"] == "text" else [str(WA), "send-file", chat, inner]
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, timeout=900, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return False, "timeout"
+    err = (r.stderr or r.stdout).strip().splitlines()
+    return r.returncode == 0, (err[-1][:200] if err and r.returncode else "")
+
+
+# ---------------------------------------------------------------- dispatch
+def st_dir(b):
+    d = STATE / b["report"] / b["id"]
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def read_status(d):
+    try:
+        return json.loads((d / "status.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def write_status(d, s):
+    tmp = d / "status.json.tmp"
+    tmp.write_text(json.dumps(s, indent=1))
+    tmp.replace(d / "status.json")
+
+
+def process(b, wa_ok):
+    d = st_dir(b)
+    with open(d / ".lock", "a") as lk:          # one sender per bundle (timer vs. `rbot send`)
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        return _process(b, wa_ok, d)
+
+
+def _process(b, wa_ok, d):
+    s = read_status(d)
+    if s.get("state") in ("done", "failed", "expired", "invalid"):
+        return s["state"]
+    s.setdefault("attempts", 0)
+    s["mode"], s["report"], s["id"] = b["mode"], b["report"], b["id"]
+    pending, errors = 0, []
+    for ch, dest in b["dests"]:
+        key = hashlib.sha1(f"{ch}:{dest}".encode()).hexdigest()[:12]
+        if ch == "whatsapp" and not wa_ok:
+            pending += sum(1 for i in range(len(b["items"])) if not (d / f"{key}.{i}").exists())
+            errors.append("whatsapp not ready")
+            continue
+        for i, it in enumerate(b["items"]):
+            m = d / f"{key}.{i}"
+            if m.exists():
+                continue
+            path = b["dir"] / it["file"]
+            if ch == "telegram":
+                ok, err = send_telegram(dest, it, path)
+            else:
+                with open(WA_LOCK, "a") as lk:
+                    fcntl.flock(lk, fcntl.LOCK_EX)     # waits while another sender or bundle is sending
+                    ok, err = send_whatsapp(dest, it, path, b)
+            label = dest if ch == "whatsapp" else "chat:" + key[:6]
+            if ok:
+                m.touch()
+                log(f"sent {b['report']}/{b['id']} item {i} ({it['type']}) -> {ch} {label}")
+            else:
+                pending += len(b["items"]) - i
+                errors.append(f"{ch} {label} item {i}: {err}")
+                log(f"FAIL {b['report']}/{b['id']} item {i} -> {ch} {label}: {err}")
+                break                                    # keep the order for this destination
+    s["last_try"] = dt.datetime.now().isoformat(timespec="seconds")
+    if pending == 0:
+        s["state"] = "done"
+        s.pop("errors", None)
+    else:
+        s["state"] = "pending"
+        s["errors"] = errors[-5:]
+        if any(e != "whatsapp not ready" for e in errors):
+            s["attempts"] += 1   # WhatsApp offline is not counted: the wa-watchdog alerts for that, bundle waits (max MAX_AGE_H)
+        if s["attempts"] == ALERT_AT and not s.get("alerted"):
+            s["alerted"] = True
+            alert(b, f"masih gagal setelah {ALERT_AT} percobaan: {errors[-1]}")
+        if s["attempts"] >= MAX_ATTEMPTS:
+            s["state"] = "failed"
+            alert(b, f"GAGAL, berhenti mencoba: {errors[-1]}")
+    write_status(d, s)
+    return s["state"]
+
+
+def alert(b, msg):
+    chat = b["cfg"].get("alert_telegram") or telegram_secret()[1]
+    pic = b["cfg"].get("pic", "")
+    text = f"⚠️ report-bot [{b['report']}] bundle {b['id']} ({b['mode']}): {msg}" + (f"\nPIC: {pic}" if pic else "")
+    if chat:
+        _tg_post("sendMessage", {"chat_id": chat, "text": text[:TEXT_MAX]})
+    log("ALERT " + text.replace("\n", " "))
+
+
+def ready_bundles():
+    for rdir in sorted(OUTBOX.iterdir()) if OUTBOX.exists() else []:
+        if not rdir.is_dir():
+            continue
+        for bdir in sorted(rdir.iterdir()):
+            if bdir.is_dir() and (bdir / "READY").is_file():
+                yield bdir
+
+
+def dispatch():
+    with open(HOME / "state" / ".dispatch.lock", "a") as lk:
+        try:
+            fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0                                     # previous run still sending
+        todo, wa = [], None
+        for bdir in ready_bundles():
+            sd = STATE / bdir.parent.name / bdir.name
+            if read_status(sd).get("state") in ("done", "failed", "expired", "invalid"):
+                continue
+            age_h = (time.time() - (bdir / "READY").stat().st_mtime) / 3600
+            try:
+                b = validate(bdir)
+            except BundleError as e:
+                sd.mkdir(parents=True, exist_ok=True)
+                write_status(sd, {"state": "invalid", "error": str(e)})
+                try:
+                    cfg = report_cfg(bdir.parent.name)
+                except (BundleError, ValueError):
+                    cfg = {}
+                fake = {"report": bdir.parent.name, "id": bdir.name, "mode": "?", "cfg": cfg}
+                alert(fake, f"bundle DITOLAK: {e}")
+                continue
+            if age_h > MAX_AGE_H:
+                write_status(st_dir(b), {"state": "expired", "age_h": round(age_h, 1)})
+                alert(b, f"tidak dikirim: bundle sudah {age_h:.0f} jam (maks {MAX_AGE_H})")
+                continue
+            todo.append(b)
+        for b in todo:
+            if wa is None and any(ch == "whatsapp" for ch, _ in b["dests"]):
+                wa = wa_state() == "ready"
+            st = process(b, bool(wa))
+            log(f"{b['report']}/{b['id']}: {st}")
+    return 0
+
+
+def cmd_status(report=None):
+    rows = []
+    for sd in sorted(STATE.glob("*/*")) if STATE.exists() else []:
+        if sd.is_dir() and (not report or sd.parent.name == report):
+            s = read_status(sd)
+            rows.append((s.get("last_try", ""), sd.parent.name, sd.name, s.get("state", "?"), s.get("mode", ""),
+                         "; ".join(s.get("errors", [])) or s.get("error", "")))
+    for r in sorted(rows)[-30:]:
+        print(" | ".join(r))
+
+
+def cmd_reports():
+    for p in sorted(REPORTS.glob("*.json")):
+        c = json.loads(p.read_text(encoding="utf-8"))
+        def fmt(block):
+            tg = ["admin" if d == "default" else "chat" for d in block.get("telegram", [])]
+            return f"telegram={tg} whatsapp={block.get('whatsapp', [])}"
+        print(f"{p.stem}: {c.get('title', '')} | PIC {c.get('pic', '-')}\n  live: {fmt(c.get('live', {}))}\n  test: {fmt(c.get('test', {}))}")
+
+
+def main():
+    os.umask(0o077)
+    for d in (OUTBOX, STATE, LOGS):
+        d.mkdir(parents=True, exist_ok=True)
+    ap = argparse.ArgumentParser(prog="rbot")
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    sp.add_parser("dispatch")
+    for c in ("send", "validate"):
+        sp.add_parser(c).add_argument("bundle")
+    sp.add_parser("status").add_argument("report", nargs="?")
+    sp.add_parser("reports")
+    sp.add_parser("notify").add_argument("text")
+    a = ap.parse_args()
+    if a.cmd == "dispatch":
+        return dispatch()
+    if a.cmd in ("send", "validate"):
+        try:
+            b = validate(pathlib.Path(a.bundle))
+        except BundleError as e:
+            print(f"INVALID: {e}")
+            return 2
+        print(f"OK: {b['report']}/{b['id']} mode={b['mode']} items={len(b['items'])} destinations={len(b['dests'])}")
+        if a.cmd == "send":
+            wa = wa_state() == "ready" if any(ch == "whatsapp" for ch, _ in b["dests"]) else False
+            st = process(b, wa)
+            print(st)
+            return 0 if st == "done" else 1
+        return 0
+    if a.cmd == "status":
+        return cmd_status(a.report) or 0
+    if a.cmd == "reports":
+        return cmd_reports() or 0
+    if a.cmd == "notify":
+        _, chat = telegram_secret()
+        ok, err = _tg_post("sendMessage", {"chat_id": chat, "text": a.text[:TEXT_MAX]}) if chat else (False, "no chat")
+        print("sent" if ok else f"failed: {err}")
+        return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
