@@ -167,11 +167,18 @@ async function typeMention(page, tok, names) {
   if (!label) { await page.keyboard.insertText("@" + (fallback || key)); return false; }
   const query = isAll ? "all" : label.split(/\s+/)[0];   // a space closes the mention list: search by the first word, pick the exact name
   await page.keyboard.type("@" + query, { delay: 40 });
-  await page.waitForTimeout(1500);
-  const btn = isAll
-    ? page.locator('button:has([data-testid="mention-all-list-item"])').first()
-    : page.locator('button:has([data-testid="contact-mention-list-item"])').filter({ hasText: new RegExp("^\\s*" + label.replace(/[.*+?^${}()|[\]\\]/g, "\\export async function send(name, text, { dryRun = false } = {}) {") + "\\s*$") }).first();
-  if (await btn.count()) { await btn.click({ timeout: 5000 }); await page.waitForTimeout(400); return true; }
+  // Contacts without a profile photo carry an icon whose text ("ic-person-filled") comes before the name in
+  // textContent, so match the visible innerText exactly. Big groups can take a moment to fill the list: wait up to 4 s.
+  const sel = isAll ? 'button:has([data-testid="mention-all-list-item"])' : 'button:has([data-testid="contact-mention-list-item"])';
+  let btn = null;
+  for (const t0 = Date.now(); Date.now() - t0 < 4000; await page.waitForTimeout(250)) {
+    const items = page.locator(sel);
+    if (isAll) { if (await items.count()) { btn = items.first(); break; } continue; }
+    const texts = await items.evaluateAll((els) => els.map((e) => (e.innerText || "").trim()));
+    const i = texts.findIndex((x) => x === label || x.split("\n")[0].trim() === label);
+    if (i >= 0) { btn = items.nth(i); break; }
+  }
+  if (btn) { await btn.click({ timeout: 5000 }); await page.waitForTimeout(400); return true; }
   for (let i = 0; i < query.length; i++) await page.keyboard.press("Backspace");   // keep the "@", type the rest as text
   // Escape only closes an open mention list; with no list (private chat) it would close the chat itself
   if (await page.locator('[data-testid="contact-mention-list-item"], [data-testid="mention-all-list-item"]').count()) await page.keyboard.press("Escape").catch(() => {});
